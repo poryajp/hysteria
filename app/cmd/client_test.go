@@ -54,6 +54,10 @@ func TestClientConfig(t *testing.T) {
 				MinPacketSize: 100,
 				MaxPacketSize: 1200,
 			},
+			HeaderCustom: clientConfigObfsHeaderCustom{
+				Client: "4f5054494f4e53207369703a6578616d706c652e636f6d205349502f322e300d0a435365713a2031204f5054494f4e530d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+				Server: "5349502f322e3020323030204f4b0d0a435365713a2031204f5054494f4e530d0a416c6c6f773a20494e564954450d0a537570706f727465643a207265706c616365730d0a0d0a",
+			},
 		},
 		TLS: clientConfigTLS{
 			SNI:               "another.example.com",
@@ -216,6 +220,21 @@ func TestClientConfigURI(t *testing.T) {
 					Type: "gecko",
 					Gecko: clientConfigObfsGecko{
 						Password: "hidden",
+					},
+				},
+			},
+		},
+		{
+			uri:   "hysteria2://pw@sip.example.com:443/?obfs=header-custom&obfs-client=4f5054494f4e53&obfs-server=5349502f322e30",
+			uriOK: true,
+			config: &clientConfig{
+				Server: "sip.example.com:443",
+				Auth:   "pw",
+				Obfs: clientConfigObfs{
+					Type: "header-custom",
+					HeaderCustom: clientConfigObfsHeaderCustom{
+						Client: "4f5054494f4e53",
+						Server: "5349502f322e30",
 					},
 				},
 			},

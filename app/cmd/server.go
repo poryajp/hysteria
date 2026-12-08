@@ -115,10 +115,16 @@ type serverConfigObfsGecko struct {
 	MaxPacketSize int    `mapstructure:"maxPacketSize"`
 }
 
+type serverConfigObfsHeaderCustom struct {
+	Client string `mapstructure:"client"`
+	Server string `mapstructure:"server"`
+}
+
 type serverConfigObfs struct {
-	Type       string                     `mapstructure:"type"`
-	Salamander serverConfigObfsSalamander `mapstructure:"salamander"`
-	Gecko      serverConfigObfsGecko      `mapstructure:"gecko"`
+	Type         string                       `mapstructure:"type"`
+	Salamander   serverConfigObfsSalamander   `mapstructure:"salamander"`
+	Gecko        serverConfigObfsGecko        `mapstructure:"gecko"`
+	HeaderCustom serverConfigObfsHeaderCustom `mapstructure:"headerCustom"`
 }
 
 type serverConfigTLS struct {
@@ -450,6 +456,20 @@ func (c *serverConfig) wrapObfs(conn net.PacketConn) (net.PacketConn, error) {
 		})
 		if err != nil {
 			return nil, configError{Field: "obfs.gecko", Err: err}
+		}
+		return wrapped, nil
+	case "header-custom", "custom":
+		clientHdr, err := obfs.ParseHexHeader(c.Obfs.HeaderCustom.Client)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom.client", Err: err}
+		}
+		serverHdr, err := obfs.ParseHexHeader(c.Obfs.HeaderCustom.Server)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom.server", Err: err}
+		}
+		wrapped, err := obfs.WrapPacketConnHeaderCustom(conn, serverHdr, clientHdr)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom", Err: err}
 		}
 		return wrapped, nil
 	default:

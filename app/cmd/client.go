@@ -145,10 +145,16 @@ type clientConfigObfsGecko struct {
 	MaxPacketSize int    `mapstructure:"maxPacketSize"`
 }
 
+type clientConfigObfsHeaderCustom struct {
+	Client string `mapstructure:"client"`
+	Server string `mapstructure:"server"`
+}
+
 type clientConfigObfs struct {
-	Type       string                     `mapstructure:"type"`
-	Salamander clientConfigObfsSalamander `mapstructure:"salamander"`
-	Gecko      clientConfigObfsGecko      `mapstructure:"gecko"`
+	Type         string                       `mapstructure:"type"`
+	Salamander   clientConfigObfsSalamander   `mapstructure:"salamander"`
+	Gecko        clientConfigObfsGecko        `mapstructure:"gecko"`
+	HeaderCustom clientConfigObfsHeaderCustom `mapstructure:"headerCustom"`
 }
 
 type clientConfigTLS struct {
@@ -351,6 +357,20 @@ func (c *clientConfig) wrapObfs(conn net.PacketConn) (net.PacketConn, error) {
 			return nil, configError{Field: "obfs.gecko", Err: err}
 		}
 		return wrapped, nil
+	case "header-custom", "custom":
+		clientHdr, err := obfs.ParseHexHeader(c.Obfs.HeaderCustom.Client)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom.client", Err: err}
+		}
+		serverHdr, err := obfs.ParseHexHeader(c.Obfs.HeaderCustom.Server)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom.server", Err: err}
+		}
+		wrapped, err := obfs.WrapPacketConnHeaderCustom(conn, clientHdr, serverHdr)
+		if err != nil {
+			return nil, configError{Field: "obfs.headerCustom", Err: err}
+		}
+		return wrapped, nil
 	default:
 		return nil, configError{Field: "obfs.type", Err: errors.New("unsupported obfuscation type")}
 	}
@@ -533,6 +553,14 @@ func (c *clientConfig) URI() string {
 	case "gecko":
 		q.Set("obfs", "gecko")
 		q.Set("obfs-password", c.Obfs.Gecko.Password)
+	case "header-custom", "custom":
+		q.Set("obfs", "header-custom")
+		if c.Obfs.HeaderCustom.Client != "" {
+			q.Set("obfs-client", c.Obfs.HeaderCustom.Client)
+		}
+		if c.Obfs.HeaderCustom.Server != "" {
+			q.Set("obfs-server", c.Obfs.HeaderCustom.Server)
+		}
 	}
 	if c.TLS.SNI != "" {
 		q.Set("sni", c.TLS.SNI)
@@ -601,6 +629,9 @@ func (c *clientConfig) parseURI() bool {
 			c.Obfs.Salamander.Password = q.Get("obfs-password")
 		case "gecko":
 			c.Obfs.Gecko.Password = q.Get("obfs-password")
+		case "header-custom", "custom":
+			c.Obfs.HeaderCustom.Client = q.Get("obfs-client")
+			c.Obfs.HeaderCustom.Server = q.Get("obfs-server")
 		}
 	}
 	if sni := q.Get("sni"); sni != "" {
