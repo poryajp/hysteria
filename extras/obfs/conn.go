@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const udpBufferSize = 2048 // QUIC packets are at most 1500 bytes long, so 2k should be more than enough
+const udpBufferSize = 4096 // Enough for QUIC packets plus custom obfuscation headers
 
 // obfuscator wraps a per-packet, length-preserving cipher.
 // Obfuscate / Deobfuscate return the number of bytes written to out.
@@ -90,6 +90,10 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	c.writeMutex.Lock()
 	nn := c.Obfs.Obfuscate(p, c.writeBuf)
+	if nn <= 0 {
+		c.writeMutex.Unlock()
+		return len(p), nil
+	}
 	_, err = c.Conn.WriteTo(c.writeBuf[:nn], addr)
 	c.writeMutex.Unlock()
 	if err == nil {
