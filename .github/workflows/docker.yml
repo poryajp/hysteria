@@ -1,9 +1,14 @@
 name: "Build Docker Image"
 
 on:
+  workflow_dispatch:
   push:
     tags:
-      - app/v*.*.*
+      - "app/v*.*.*"
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   docker:
@@ -14,10 +19,27 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Get version
-        id: get_version
-        run: echo "version=$(git describe --tags --always --match 'app/v*' | sed -n 's|app/\([^/-]*\)\(-.*\)\{0,1\}|\1|p')" >> $GITHUB_OUTPUT
+      - name: Prepare metadata
+        id: meta
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/hysteria"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+
+          if [[ "${GITHUB_REF}" == refs/tags/app/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/app/}"
+            TAGS="${IMAGE}:latest,${IMAGE}:v2,${IMAGE}:${VERSION}"
+          else
+            DESC=$(git describe --tags --always --match 'app/v*' 2>/dev/null || echo "${SHORT_SHA}")
+            VERSION="${DESC#app/}"
+            TAGS="${IMAGE}:latest,${IMAGE}:sha-${SHORT_SHA}"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -25,11 +47,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Login to DockerHub
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
         id: docker_build
@@ -38,7 +61,10 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: tobyxdd/hysteria:latest,tobyxdd/hysteria:v2,tobyxdd/hysteria:${{ steps.get_version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.version }}
+            APP_COMMIT=${{ github.sha }}
 
       - name: Image digest
-        run: echo ${{ steps.docker_build.outputs.digest }}
+        run: echo "${{ steps.docker_build.outputs.digest }}"

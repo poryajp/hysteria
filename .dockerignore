@@ -1,0 +1,14 @@
+.git
+.github
+build
+test-configs
+media-kit
+*.exe
+*.exe~
+*.log
+*.out
+*.test
+go.work
+go.work.sum
+.venv
+__pycache__

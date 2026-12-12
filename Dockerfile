@@ -1,20 +1,37 @@
-FROM golang:1-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 # GOPROXY is disabled by default, use:
 # docker build --build-arg GOPROXY="https://goproxy.io" ...
 # to enable GOPROXY.
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG GOPROXY=""
+ARG APP_VERSION="v2.14.0-custom"
+ARG APP_COMMIT=""
 
-ENV GOPROXY ${GOPROXY}
+ENV GOPROXY=${GOPROXY}
 
-COPY . /go/src/github.com/apernet/hysteria
+WORKDIR /src
 
-WORKDIR /go/src/github.com/apernet/hysteria
+# Download Go modules first for better layer caching
+COPY core/go.mod core/go.sum ./core/
+COPY extras/go.mod extras/go.sum ./extras/
+COPY app/go.mod app/go.sum ./app/
 
-RUN set -ex \
-    && apk add git build-base bash python3 \
-    && python hyperbole.py build -r \
-    && mv ./build/hysteria-* /go/bin/hysteria
+WORKDIR /src/app
+RUN go mod download
+
+WORKDIR /src
+COPY core/ ./core/
+COPY extras/ ./extras/
+COPY app/ ./app/
+
+WORKDIR /src/app
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    -trimpath \
+    -o /go/bin/hysteria \
+    -ldflags "-s -w -X github.com/apernet/hysteria/app/v2/cmd.appVersion=${APP_VERSION} -X github.com/apernet/hysteria/app/v2/cmd.appType=release -X github.com/apernet/hysteria/app/v2/cmd.appPlatform=${TARGETOS} -X github.com/apernet/hysteria/app/v2/cmd.appArch=${TARGETARCH} -X github.com/apernet/hysteria/app/v2/cmd.appCommit=${APP_COMMIT}" \
+    .
 
 # multi-stage builds to create the final image
 FROM alpine AS dist
