@@ -43,13 +43,17 @@ type HandshakeInfo struct {
 }
 
 func NewClient(config *Config) (Client, *HandshakeInfo, error) {
+	return newClientWithContext(context.Background(), config)
+}
+
+func newClientWithContext(ctx context.Context, config *Config) (Client, *HandshakeInfo, error) {
 	if err := config.verifyAndFill(); err != nil {
 		return nil, nil, err
 	}
 	c := &clientImpl{
 		config: config,
 	}
-	info, err := c.connect()
+	info, err := c.connect(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -66,7 +70,7 @@ type clientImpl struct {
 	udpSM *udpSessionManager
 }
 
-func (c *clientImpl) connect() (*HandshakeInfo, error) {
+func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -116,7 +120,7 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		},
 	}
 	// Send auth HTTP request
-	req := &http.Request{
+	req := (&http.Request{
 		Method: http.MethodPost,
 		URL: &url.URL{
 			Scheme: "https",
@@ -124,7 +128,7 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 			Path:   protocol.URLPath,
 		},
 		Header: make(http.Header),
-	}
+	}).WithContext(ctx)
 	protocol.AuthRequestToHeader(req.Header, protocol.AuthRequest{
 		Auth: c.config.Auth,
 		Rx:   c.config.BandwidthConfig.MaxRx,
@@ -242,6 +246,20 @@ func (c *clientImpl) Close() error {
 	_ = c.tr.Close()
 	_ = c.pktConn.Close()
 	return nil
+}
+
+func (c *clientImpl) localAddr() net.Addr {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.LocalAddr()
+}
+
+func (c *clientImpl) done() <-chan struct{} {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Context().Done()
 }
 
 var nonPermanentErrors = []error{

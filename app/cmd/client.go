@@ -74,6 +74,8 @@ func initClientFlags() {
 type clientConfig struct {
 	Server        string                 `mapstructure:"server"`
 	Auth          string                 `mapstructure:"auth"`
+	Connections   *int                   `mapstructure:"connections"`
+	LoadBalance   string                 `mapstructure:"loadBalance"`
 	Realm         clientConfigRealm      `mapstructure:"realm"`
 	Transport     clientConfigTransport  `mapstructure:"transport"`
 	Obfs          clientConfigObfs       `mapstructure:"obfs"`
@@ -189,7 +191,13 @@ type clientConfigBandwidth struct {
 	Up                      string `mapstructure:"up"`
 	Down                    string `mapstructure:"down"`
 	DisableLossCompensation bool   `mapstructure:"disableLossCompensation"`
+	Mode                    string `mapstructure:"mode"`
 }
+
+const (
+	bandwidthModeShared        = "shared"
+	bandwidthModePerConnection = "per-connection"
+)
 
 type clientConfigCongestion struct {
 	Type       string `mapstructure:"type"`
@@ -495,18 +503,31 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 }
 
 func (c *clientConfig) fillBandwidthConfig(hyConfig *client.Config) error {
+	return c.fillBandwidthConfigFor(hyConfig, 1)
+}
+
+func (c *clientConfig) fillBandwidthConfigFor(hyConfig *client.Config, poolSize int) error {
+	mode, err := c.bandwidthMode()
+	if err != nil {
+		return err
+	}
 	// New core now allows users to omit bandwidth values and use built-in congestion control
-	var err error
 	if c.Bandwidth.Up != "" {
 		hyConfig.BandwidthConfig.MaxTx, err = utils.ConvBandwidth(c.Bandwidth.Up)
 		if err != nil {
 			return configError{Field: "bandwidth.up", Err: err}
+		}
+		if poolSize > 1 && mode == bandwidthModeShared && hyConfig.BandwidthConfig.MaxTx > 0 {
+			hyConfig.BandwidthConfig.MaxTx = max(uint64(1), hyConfig.BandwidthConfig.MaxTx/uint64(poolSize))
 		}
 	}
 	if c.Bandwidth.Down != "" {
 		hyConfig.BandwidthConfig.MaxRx, err = utils.ConvBandwidth(c.Bandwidth.Down)
 		if err != nil {
 			return configError{Field: "bandwidth.down", Err: err}
+		}
+		if poolSize > 1 && mode == bandwidthModeShared && hyConfig.BandwidthConfig.MaxRx > 0 {
+			hyConfig.BandwidthConfig.MaxRx = max(uint64(1), hyConfig.BandwidthConfig.MaxRx/uint64(poolSize))
 		}
 	}
 	hyConfig.BandwidthConfig.DisableLossCompensation = c.Bandwidth.DisableLossCompensation
@@ -649,25 +670,104 @@ func (c *clientConfig) parseURI() bool {
 	return true
 }
 
+func (c *clientConfig) connectionCount() (int, error) {
+	if c.Connections == nil {
+		return 1, nil
+	}
+	n := *c.Connections
+	if n < client.MinPoolConnections || n > client.MaxPoolConnections {
+		return 0, configError{
+			Field: "connections",
+			Err:   fmt.Errorf("must be between %d and %d", client.MinPoolConnections, client.MaxPoolConnections),
+		}
+	}
+	return n, nil
+}
+
+func (c *clientConfig) loadBalanceStrategy() (client.LoadBalanceStrategy, error) {
+	switch strings.ToLower(strings.TrimSpace(c.LoadBalance)) {
+	case "", string(client.LoadBalanceLeastActive):
+		return client.LoadBalanceLeastActive, nil
+	case string(client.LoadBalanceRoundRobin):
+		return client.LoadBalanceRoundRobin, nil
+	default:
+		return "", configError{
+			Field: "loadBalance",
+			Err:   fmt.Errorf("unsupported loadBalance strategy %q (expected least-active or round-robin)", c.LoadBalance),
+		}
+	}
+}
+
+func (c *clientConfig) bandwidthMode() (string, error) {
+	switch strings.ToLower(strings.TrimSpace(c.Bandwidth.Mode)) {
+	case "", bandwidthModeShared:
+		return bandwidthModeShared, nil
+	case bandwidthModePerConnection:
+		return bandwidthModePerConnection, nil
+	default:
+		return "", configError{
+			Field: "bandwidth.mode",
+			Err:   fmt.Errorf("unsupported bandwidth mode %q (expected shared or per-connection)", c.Bandwidth.Mode),
+		}
+	}
+}
+
+func (c *clientConfig) validatePool() error {
+	n, err := c.connectionCount()
+	if err != nil {
+		return err
+	}
+	if _, err := c.loadBalanceStrategy(); err != nil {
+		return err
+	}
+	if _, err := c.bandwidthMode(); err != nil {
+		return err
+	}
+	if n > 1 {
+		if addr, ok, err := c.parseRealmAddr(); err == nil && ok && addr.LocalPort != 0 {
+			return configError{
+				Field: "connections",
+				Err:   errors.New("cannot be greater than 1 when realm address specifies a fixed local port"),
+			}
+		}
+	}
+	return nil
+}
+
 // Config validates the fields and returns a ready-to-use Hysteria client config
 func (c *clientConfig) Config() (*client.Config, error) {
-	if realmAddr, ok, err := c.parseRealmAddr(); ok || err != nil {
+	return c.buildClientConfig(1)
+}
+
+func (c *clientConfig) buildClientConfig(poolSize int) (*client.Config, error) {
+	if err := c.validatePool(); err != nil {
+		return nil, err
+	}
+	cfg := *c
+	if realmAddr, ok, err := cfg.parseRealmAddr(); ok || err != nil {
 		if err != nil {
 			return nil, configError{Field: "server", Err: err}
 		}
-		return c.realmConfig(realmAddr)
+		hyConfig, err := cfg.realmConfig(realmAddr)
+		if err != nil {
+			return nil, err
+		}
+		if err := cfg.fillBandwidthConfigFor(hyConfig, poolSize); err != nil {
+			return nil, err
+		}
+		return hyConfig, nil
 	}
-	c.parseURI()
+	cfg.parseURI()
 	hyConfig := &client.Config{}
 	fillers := []func(*client.Config) error{
-		c.fillServerAddr,
-		c.fillConnFactory,
-		c.fillAuth,
-		c.fillTLSConfig,
-		c.fillQUICConfig,
-		c.fillCongestionConfig,
-		c.fillBandwidthConfig,
-		c.fillFastOpen,
+		cfg.fillServerAddr,
+		cfg.fillConnFactory,
+		cfg.fillAuth,
+		cfg.fillTLSConfig,
+		cfg.fillQUICConfig,
+		cfg.fillCongestionConfig,
+		func(hc *client.Config) error { return cfg.fillBandwidthConfigFor(hc, poolSize) },
+		cfg.fillFastOpen,
 	}
 	for _, f := range fillers {
 		if err := f(hyConfig); err != nil {
@@ -875,25 +975,65 @@ func runClient(v *viper.Viper) {
 		logger.Fatal("failed to parse client config", zap.Error(err))
 	}
 
+	if err := config.validatePool(); err != nil {
+		logger.Fatal("failed to load client config", zap.Error(err))
+	}
+	config.parseURI()
 	if err := config.validateMimic(); err != nil {
 		logger.Fatal("failed to load client config", zap.Error(err))
 	}
 	mimicInst := config.startMimic()
 	defer mimicInst.Close()
 
-	c, err := client.NewReconnectableClient(
-		config.Config,
-		func(c client.Client, info *client.HandshakeInfo, count int) {
-			connectLog(info, count)
-			// On the client side, we start checking for updates after we successfully connect
-			// to the server, which, depending on whether lazy mode is enabled, may or may not
-			// be immediately after the client starts. We don't want the update check request
-			// to interfere with the lazy mode option.
-			if count == 1 && !disableUpdateCheck {
-				go runCheckUpdateClient(c)
-			}
-		}, config.Lazy,
-	)
+	connCount, _ := config.connectionCount()
+	lbStrategy, _ := config.loadBalanceStrategy()
+
+	var c client.Client
+	var err error
+	if connCount == 1 {
+		c, err = client.NewReconnectableClient(
+			config.Config,
+			func(c client.Client, info *client.HandshakeInfo, count int) {
+				connectLog(info, count)
+				// On the client side, we start checking for updates after we successfully connect
+				// to the server, which, depending on whether lazy mode is enabled, may or may not
+				// be immediately after the client starts. We don't want the update check request
+				// to interfere with the lazy mode option.
+				if count == 1 && !disableUpdateCheck {
+					go runCheckUpdateClient(c)
+				}
+			}, config.Lazy,
+		)
+	} else {
+		logger.Info("initializing multi-connection client pool",
+			zap.Int("connections", connCount),
+			zap.String("loadBalance", string(lbStrategy)))
+		var updateOnce sync.Once
+		c, err = client.NewReconnectablePool(
+			func() (*client.Config, error) {
+				return config.buildClientConfig(connCount)
+			},
+			client.PoolOptions{
+				Connections: connCount,
+				Strategy:    lbStrategy,
+				Lazy:        config.Lazy,
+				ConnectedFunc: func(c client.Client, info *client.HandshakeInfo, ev client.PoolEvent) {
+					poolConnectLog(info, ev)
+					if !disableUpdateCheck {
+						updateOnce.Do(func() {
+							go runCheckUpdateClient(c)
+						})
+					}
+				},
+				ErrorFunc: func(slot int, total int, err error) {
+					logger.Warn("pool connection failed",
+						zap.Int("slot", slot),
+						zap.Int("total", total),
+						zap.Error(err))
+				},
+			},
+		)
+	}
 	if err != nil {
 		logger.Fatal("failed to initialize client", zap.Error(err))
 	}
@@ -1379,6 +1519,24 @@ func connectLog(info *client.HandshakeInfo, count int) {
 		zap.Uint64("tx", info.Tx),
 		zap.Bool("ech", info.ECHAccepted),
 		zap.Int("count", count))
+}
+
+func poolConnectLog(info *client.HandshakeInfo, ev client.PoolEvent) {
+	fields := []zap.Field{
+		zap.Int("slot", ev.Slot),
+		zap.Int("total", ev.Total),
+		zap.String("addr", info.ServerAddr.String()),
+	}
+	if ev.LocalAddr != nil {
+		fields = append(fields, zap.String("localAddr", ev.LocalAddr.String()))
+	}
+	fields = append(fields,
+		zap.Bool("udpEnabled", info.UDPEnabled),
+		zap.Uint64("tx", info.Tx),
+		zap.Bool("ech", info.ECHAccepted),
+		zap.Int("count", ev.Count),
+	)
+	logger.Info("connected to server", fields...)
 }
 
 type socks5Logger struct{}

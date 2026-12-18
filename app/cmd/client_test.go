@@ -3,6 +3,7 @@ package cmd
 import (
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,8 +23,10 @@ func TestClientConfig(t *testing.T) {
 	assert.NoError(t, err)
 	assertAllFieldsSet(t, config, "client")
 	assert.Equal(t, config, clientConfig{
-		Server: "example.com",
-		Auth:   "weak_ahh_password",
+		Server:      "example.com",
+		Auth:        "weak_ahh_password",
+		Connections: intRef(4),
+		LoadBalance: "round-robin",
 		Realm: clientConfigRealm{
 			STUNServers:  []string{"stun1.example.com:3478", "stun2.example.com:3478"},
 			STUNTimeout:  6 * time.Second,
@@ -98,6 +101,7 @@ func TestClientConfig(t *testing.T) {
 			Up:                      "200 mbps",
 			Down:                    "1 gbps",
 			DisableLossCompensation: true,
+			Mode:                    "per-connection",
 		},
 		FastOpen: true,
 		Lazy:     true,
@@ -409,4 +413,136 @@ func stringRef(s string) *string {
 
 func uint32Ref(i uint32) *uint32 {
 	return &i
+}
+
+func intRef(i int) *int {
+	return &i
+}
+
+func TestClientPoolConfigValidation(t *testing.T) {
+	n, err := (&clientConfig{}).connectionCount()
+	assert.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	for _, valid := range []int{1, 16, 32} {
+		n, err := (&clientConfig{Connections: intRef(valid)}).connectionCount()
+		assert.NoError(t, err)
+		assert.Equal(t, valid, n)
+	}
+
+	for _, invalid := range []int{0, -1, 33, 100} {
+		_, err := (&clientConfig{Connections: intRef(invalid)}).connectionCount()
+		assert.Error(t, err)
+	}
+
+	lb, err := (&clientConfig{}).loadBalanceStrategy()
+	assert.NoError(t, err)
+	assert.Equal(t, client.LoadBalanceLeastActive, lb)
+
+	lb, err = (&clientConfig{LoadBalance: "ROUND-ROBIN"}).loadBalanceStrategy()
+	assert.NoError(t, err)
+	assert.Equal(t, client.LoadBalanceRoundRobin, lb)
+
+	_, err = (&clientConfig{LoadBalance: "random"}).loadBalanceStrategy()
+	assert.Error(t, err)
+
+	mode, err := (&clientConfig{}).bandwidthMode()
+	assert.NoError(t, err)
+	assert.Equal(t, bandwidthModeShared, mode)
+
+	mode, err = (&clientConfig{Bandwidth: clientConfigBandwidth{Mode: "per-connection"}}).bandwidthMode()
+	assert.NoError(t, err)
+	assert.Equal(t, bandwidthModePerConnection, mode)
+
+	_, err = (&clientConfig{Bandwidth: clientConfigBandwidth{Mode: "split"}}).bandwidthMode()
+	assert.Error(t, err)
+
+	// Realm with fixed lport must reject connections > 1
+	err = (&clientConfig{
+		Server:      "realm://token@example.com/myrealm?lport=4433",
+		Connections: intRef(2),
+	}).validatePool()
+	assert.Error(t, err)
+
+	// Realm without fixed localPort allows connections > 1
+	err = (&clientConfig{
+		Server:      "realm://token@example.com/myrealm",
+		Connections: intRef(4),
+	}).validatePool()
+	assert.NoError(t, err)
+}
+
+func TestClientBandwidthSharing(t *testing.T) {
+	t.Run("shared splits across pool", func(t *testing.T) {
+		hyCfg := &client.Config{}
+		c := &clientConfig{
+			Bandwidth: clientConfigBandwidth{
+				Up:   "100 mbps",
+				Down: "200 mbps",
+			},
+		}
+		assert.NoError(t, c.fillBandwidthConfigFor(hyCfg, 4))
+		assert.Equal(t, uint64(100_000_000/8/4), hyCfg.BandwidthConfig.MaxTx)
+		assert.Equal(t, uint64(200_000_000/8/4), hyCfg.BandwidthConfig.MaxRx)
+	})
+
+	t.Run("per-connection keeps full bandwidth", func(t *testing.T) {
+		hyCfg := &client.Config{}
+		c := &clientConfig{
+			Bandwidth: clientConfigBandwidth{
+				Up:   "100 mbps",
+				Down: "200 mbps",
+				Mode: "per-connection",
+			},
+		}
+		assert.NoError(t, c.fillBandwidthConfigFor(hyCfg, 4))
+		assert.Equal(t, uint64(100_000_000/8), hyCfg.BandwidthConfig.MaxTx)
+		assert.Equal(t, uint64(200_000_000/8), hyCfg.BandwidthConfig.MaxRx)
+	})
+
+	t.Run("zero bandwidth stays zero for BBR", func(t *testing.T) {
+		hyCfg := &client.Config{}
+		c := &clientConfig{}
+		assert.NoError(t, c.fillBandwidthConfigFor(hyCfg, 8))
+		assert.Zero(t, hyCfg.BandwidthConfig.MaxTx)
+		assert.Zero(t, hyCfg.BandwidthConfig.MaxRx)
+	})
+
+	t.Run("tiny bandwidth floors at 1", func(t *testing.T) {
+		hyCfg := &client.Config{}
+		c := &clientConfig{
+			Bandwidth: clientConfigBandwidth{
+				Up: "10 bps",
+			},
+		}
+		assert.NoError(t, c.fillBandwidthConfigFor(hyCfg, 16))
+		assert.Equal(t, uint64(1), hyCfg.BandwidthConfig.MaxTx)
+	})
+}
+
+func TestClientBuildConfigConcurrentURI(t *testing.T) {
+	c := &clientConfig{
+		Server:      "hysteria2://pw@127.0.0.1:4433/?insecure=1&sni=example.com",
+		Connections: intRef(8),
+		Bandwidth: clientConfigBandwidth{
+			Up:   "80 mbps",
+			Down: "160 mbps",
+		},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(16)
+	for i := 0; i < 16; i++ {
+		go func() {
+			defer wg.Done()
+			hyCfg, err := c.buildClientConfig(8)
+			assert.NoError(t, err)
+			if hyCfg != nil {
+				assert.Equal(t, "pw", hyCfg.Auth)
+				assert.Equal(t, "example.com", hyCfg.TLSConfig.ServerName)
+				assert.Equal(t, uint64(80_000_000/8/8), hyCfg.BandwidthConfig.MaxTx)
+			}
+		}()
+	}
+	wg.Wait()
 }

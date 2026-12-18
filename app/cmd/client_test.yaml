@@ -2,6 +2,10 @@ server: example.com
 
 auth: weak_ahh_password
 
+connections: 4
+
+loadBalance: round-robin
+
 realm:
   stunServers:
     - stun1.example.com:3478
@@ -74,6 +78,7 @@ bandwidth:
   up: 200 mbps
   down: 1 gbps
   disableLossCompensation: true
+  mode: per-connection
 
 fastOpen: true
 
